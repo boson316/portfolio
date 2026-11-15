@@ -14,6 +14,16 @@ from perxona_proxy import (
     forward_perxona,
     resolve_proxy_target,
 )
+from inquiry import (
+    DEFAULT_FROM_EMAIL,
+    HONEYPOT_FIELD,
+    SendError,
+    build_email,
+    is_honeypot_filled,
+    mask_contact,
+    send_via_resend,
+    validate_inquiry,
+)
 from perxona_token import cors_origin_patterns, create_session_token, origin_allowed, parse_allowed_origins
 from rate_limit import RateLimiter
 
@@ -46,8 +56,13 @@ PERXONA_ALLOWED_ORIGINS = parse_allowed_origins(
         "https://boson316.github.io,http://localhost,http://127.0.0.1",
     )
 )
-# 只對白名單來源回 CORS 標頭（規則與 origin_allowed 相同）。
-CORS(app, origins=cors_origin_patterns(PERXONA_ALLOWED_ORIGINS))
+# 接案詢問只接受作品集網域（正式環境不含 localhost）；本機測試在 .env 另外加。
+INQUIRY_ALLOWED_ORIGINS = parse_allowed_origins(os.getenv("INQUIRY_ALLOWED_ORIGINS", "https://boson316.github.io"))
+# 只對白名單來源回 CORS 標頭（規則與 origin_allowed 相同）；/api/inquiry 用自己的白名單。
+CORS(app, resources={
+    r"/api/inquiry": {"origins": cors_origin_patterns(INQUIRY_ALLOWED_ORIGINS)},
+    r"/*": {"origins": cors_origin_patterns(PERXONA_ALLOWED_ORIGINS)},
+})
 
 # 請求大小與聊天長度上限：避免被拿來耗盡 Groq 額度。
 app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES + 100_000
@@ -65,15 +80,20 @@ if _TRUSTED_PROXY_HOPS > 0:
 CHAT_LIMITER = RateLimiter(int(os.getenv("CHAT_RATE_LIMIT_PER_MINUTE", "15")))
 TOKEN_LIMITER = RateLimiter(int(os.getenv("TOKEN_RATE_LIMIT_PER_MINUTE", "10")))
 PROXY_LIMITER = RateLimiter(int(os.getenv("PROXY_RATE_LIMIT_PER_MINUTE", "120")))
+# 接案詢問：每個 IP 每小時上限（預設 5 次，第 6 次回 429）。
+INQUIRY_LIMITER = RateLimiter(int(os.getenv("INQUIRY_RATE_LIMIT_PER_HOUR", "5")), window_seconds=3600)
+RESEND_API_KEY = (os.getenv("RESEND_API_KEY") or "").strip()
+INQUIRY_TO_EMAIL = (os.getenv("INQUIRY_TO_EMAIL") or "").strip()
+INQUIRY_FROM_EMAIL = (os.getenv("INQUIRY_FROM_EMAIL") or "").strip() or DEFAULT_FROM_EMAIL
 
 
-def rate_limited(limiter: RateLimiter):
+def rate_limited(limiter: RateLimiter, message: str = "請求過於頻繁，請稍後再試"):
     """超過上限回 429；否則回 None。"""
     if limiter.allow(request.remote_addr or "unknown"):
         return None
-    response = jsonify({"error": "請求過於頻繁，請稍後再試"})
+    response = jsonify({"error": message})
     response.status_code = 429
-    response.headers["Retry-After"] = "60"
+    response.headers["Retry-After"] = str(int(limiter.window))
     return response
 
 SYSTEM_PROMPT = """你是「小boson」，Boson（GitHub: boson316）作品集網站上的導覽助手。
@@ -403,6 +423,47 @@ def chat():
             "reply": "小boson 暫時無法回覆，請稍後再試，或寄信至 poboson316@gmail.com 聯絡站主。",
             "fallback": True
         }), 200
+
+
+@app.route("/api/inquiry", methods=["POST"])
+def inquiry():
+    """接案詢問：驗證後寄通知信給站主；內容不落地儲存。"""
+    origin = request.headers.get("Origin") or ""
+    referer = request.headers.get("Referer") or ""
+    if not origin_allowed(origin, referer, INQUIRY_ALLOWED_ORIGINS):
+        return jsonify({"error": "來源未授權"}), 403
+    limited = rate_limited(INQUIRY_LIMITER, "送出次數太多，請一小時後再試，或直接寄信給我")
+    if limited is not None:
+        return limited
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "資料格式不正確，請重新整理頁面後再試"}), 400
+    if is_honeypot_filled(data):
+        # 誘捕欄位有值：假裝成功、不寄信，避免機器人換方式重試。
+        app.logger.info("Inquiry dropped: %s field filled", HONEYPOT_FIELD)
+        return jsonify({"ok": True})
+
+    item, errors = validate_inquiry(data)
+    if item is None:
+        return jsonify({"error": "有欄位需要修正", "fields": errors}), 400
+
+    subject, text = build_email(item)
+    masked = mask_contact(item.contact_type, item.contact)
+    try:
+        send_via_resend(
+            RESEND_API_KEY,
+            INQUIRY_FROM_EMAIL,
+            INQUIRY_TO_EMAIL,
+            subject,
+            text,
+            reply_to=item.contact if item.contact_type == "email" else None,
+        )
+    except SendError as err:
+        app.logger.error("Inquiry mail failed (%s): contact=%s", err, masked)
+        return jsonify({"error": "暫時無法送出，請稍後再試"}), 502
+    app.logger.info("Inquiry sent: contact=%s budget=%s", masked, item.budget)
+    return jsonify({"ok": True})
 
 
 if __name__ == "__main__":

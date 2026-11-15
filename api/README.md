@@ -21,6 +21,7 @@ python app.py
 - **Root Directory：** `api`
 - Start：`gunicorn --bind 0.0.0.0:$PORT app:app`（會自動載入 `api/gunicorn.conf.py`：單一 process、8 個執行緒、逾時 60 秒；可用 `GUNICORN_THREADS`、`GUNICORN_TIMEOUT` 調整）
 - Environment：`PERXONA_API_KEY`、`PERXONA_ALLOWED_ORIGINS=https://boson316.github.io,...`
+- 接案詢問：`RESEND_API_KEY`、`INQUIRY_TO_EMAIL`（必填）；`INQUIRY_ALLOWED_ORIGINS=https://boson316.github.io`（正式環境不要加 localhost）
 - 選填 `GROQ_MODEL`：指定聊天模型。不設或該模型被 Groq 下架時，會依序改用 `llama-3.3-70b-versatile`、`openai/gpt-oss-20b` 等候選，再不行就向 Groq 查詢可用模型（`GET /api/health` 的 `model` 顯示目前使用的模型）。
 - 前端 `perxona-config.js` 的 `PRODUCTION_API_URL` 設為 `https://perxona.onrender.com`
 
@@ -29,6 +30,12 @@ python app.py
 - `GET /api/health` — `{ ok, groq, model, perxona, perxonaProxy, forwarding }`（不回傳任何金鑰片段）
 - `GET /api/perxona-token` — 簽 JWT；需白名單 Origin
 - `POST /api/chat` — `{ message, history? }` → `{ reply }`（`message` 上限 1000 字；每則 `history` 截斷到 1000 字）
+- `POST /api/inquiry` — 接案詢問（獨立網站 `boson316/studio` 的表單）。`{ name, contactType: phone|email|line, contact, organization?, problem, budget, deadline?: YYYY-MM-DD, consent: true, website: "" }` → `{ ok: true }`
+  - 驗證失敗回 `400` `{ error, fields: { 欄位: 中文訊息 } }`；`problem` 上限 5000 字，`name` 50、`organization` 100、`contact` 100；`deadline` 不可早於今天（以台灣時間 UTC+8 判斷）
+  - 誘捕欄位 `website` 有值：回 `200` 但不寄信
+  - 用 Resend 寄通知信給 `INQUIRY_TO_EMAIL`；寄信失敗或未設定回 `502`（不回傳內部細節）
+  - 內容不寫入資料庫或檔案；日誌只記遮罩後的聯絡方式（例如 `c***@e***`、`***678`）
+  - 只接受 `INQUIRY_ALLOWED_ORIGINS`（預設 `https://boson316.github.io`），CORS 也只對它開；每 IP 每小時 `INQUIRY_RATE_LIMIT_PER_HOUR` 次（預設 5，第 6 次回 `429`）
 
 ## 防濫用
 
